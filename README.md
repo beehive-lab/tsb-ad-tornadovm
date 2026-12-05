@@ -25,7 +25,7 @@ All kernels use TornadoVM's `KernelContext` API with explicit work-group sizes.
 
 ## Build and run
 
-Needs JDK 22 or newer (tested with JDK 25), TornadoVM 8.1.0 with `TORNADOVM_HOME` set (any backend: CUDA,
+Needs JDK 22 or newer (tested with JDK 25), TornadoVM 8.2.0 with `TORNADOVM_HOME` set (any backend: CUDA,
 OpenCL or Metal; tested with CUDA) and, for validation, Python with the `TSB-AD` package.
 
 ```bash
