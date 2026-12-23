@@ -119,6 +119,8 @@ public final class Detectors {
 
     /** stumpy.stump self-join as wrapped by TSB-AD's MatrixProfile (exclusion zone ceil(m / 4)). */
     public static final class MatrixProfile implements Detector {
+        /** Subsequences from which computing each pair once is faster. */
+        private static final int PAIRS_MIN = 20_000;
         private final int n;
         private final int m;
         private final int N;
@@ -138,8 +140,14 @@ public final class Detectors {
         private final FloatArray df;
         private final FloatArray dg;
         private final TornadoExecutionPlan plan;
+        private final IntArray range;
 
         public MatrixProfile(double[] x, int m) {
+            this(x, m, x.length - m + 1 >= PAIRS_MIN);
+        }
+
+        /** With pairs, each pair of subsequences is computed once ({@link Kernels#mpPairs}). */
+        MatrixProfile(double[] x, int m, boolean pairs) {
             this.n = x.length;
             this.m = m;
             this.N = n - m + 1;
@@ -159,6 +167,11 @@ public final class Detectors {
             best = new FloatArray(N);
             bestIdx = new IntArray(N);
             load(x);
+            range = pairs ? new IntArray(4) : null;
+            if (pairs) {
+                plan = pairsPlan();
+                return;
+            }
             TaskGraph tg = new TaskGraph("mp") //
                     .transferToDevice(DataTransferMode.EVERY_EXECUTION, xc, xlo, muD, muLo, invD, df, dg) //
                     .task("rowmax", Kernels::mpRowMax, new KernelContext(), xc, xlo, muD, muLo, invD, df, dg, best, bestIdx, N, m, excl) //
@@ -166,6 +179,53 @@ public final class Detectors {
             GridScheduler gs = new GridScheduler();
             gs.addWorkerGrid("mp.rowmax", Grids.grid1(Grids.roundUp(N, Kernels.MP_T), Kernels.MP_T));
             plan = plan(gs, tg);
+        }
+
+        private TornadoExecutionPlan pairsPlan() {
+            int groups = (N + Kernels.MPP_H - 1) / Kernels.MPP_H;
+            // workgroups this far apart never meet in a column, except where the last ones wrap round
+            int apart = (Kernels.MPP_W + Kernels.MPP_H) / Kernels.MPP_H;
+            int shared = Math.max(0, (N - Kernels.MPP_W - Kernels.MPP_H) / (apart * Kernels.MPP_H)) * apart;
+            int copies = apart + groups - shared;
+            range.set(2, shared);
+            range.set(3, apart);
+            FloatArray first = new FloatArray(N);
+            FloatArray rowBest = new FloatArray(N);
+            IntArray rowIdx = new IntArray(N);
+            FloatArray colBest = new FloatArray(Math.multiplyExact(copies, N));
+            IntArray colIdx = new IntArray(copies * N);
+            TaskGraph load = new TaskGraph("mpload") //
+                    .transferToDevice(DataTransferMode.EVERY_EXECUTION, xc, xlo, muD, muLo, invD, df, dg) //
+                    .task("init", Kernels::mpInit, new KernelContext(), xc, xlo, muD, muLo, first, rowBest, colBest, N, m, copies * N) //
+                    .persistOnDevice(xc, xlo, muD, muLo, invD, df, dg, first, rowBest, colBest);
+            TaskGraph pairs = new TaskGraph("mppairs") //
+                    .consumeFromDevice("mpload", xc, xlo, muD, muLo, invD, df, dg, first, rowBest, colBest) //
+                    .transferToDevice(DataTransferMode.EVERY_EXECUTION, range) //
+                    .task("pairs", Kernels::mpPairs, new KernelContext(), xc, xlo, muD, muLo, invD, df, dg, first, rowBest, rowIdx, colBest, colIdx, range, N, m) //
+                    .persistOnDevice(xc, xlo, muD, muLo, invD, df, dg, first, rowBest, rowIdx, colBest, colIdx);
+            TaskGraph merge = new TaskGraph("mpmerge") //
+                    .consumeFromDevice("mppairs", rowBest, rowIdx, colBest, colIdx) //
+                    .task("merge", Kernels::mpMerge, new KernelContext(), rowBest, rowIdx, colBest, colIdx, best, bestIdx, N, copies) //
+                    .transferToHost(DataTransferMode.EVERY_EXECUTION, best, bestIdx);
+            GridScheduler gs = new GridScheduler();
+            gs.addWorkerGrid("mpload.init", Grids.grid1(Grids.roundUp((long) copies * N, LOCAL), LOCAL));
+            gs.addWorkerGrid("mppairs.pairs", Grids.grid1((long) groups * Kernels.MP_T, Kernels.MP_T));
+            gs.addWorkerGrid("mpmerge.merge", Grids.grid1(Grids.roundUp(N, LOCAL), LOCAL));
+            return plan(gs, load, pairs, merge);
+        }
+
+        private void run() {
+            if (range == null) {
+                plan.execute();
+                return;
+            }
+            plan.withGraph(0).execute();
+            for (int d = excl + 1; d <= N / 2; d += Kernels.MPP_W) {
+                range.set(0, d);
+                range.set(1, Math.min(d + Kernels.MPP_W, N / 2 + 1));
+                plan.withGraph(1).execute();
+            }
+            plan.withGraph(2).execute();
         }
 
         @Override
@@ -234,7 +294,7 @@ public final class Detectors {
 
         @Override
         public double[] score() {
-            plan.execute();
+            run();
             // the correlation with the best match found in float32, again in float64
             double[] corr = new double[N];
             IntStream.range(0, N).parallel().forEach(i -> {

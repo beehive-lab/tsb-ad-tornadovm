@@ -19,6 +19,18 @@ public final class Kernels {
     public static final int VUS_TILE = 16;
     /** Diagonals (threads) and rows per matrix-profile workgroup. */
     public static final int MP_T = 64;
+    /** Matrix profile with each pair computed once: a workgroup's rows, in MPP_R stages of MPP_Q rows. */
+    public static final int MPP_Q = 32;
+    public static final int MPP_R = 4;
+    public static final int MPP_H = MPP_R * MPP_Q;
+    /** Diagonals each thread walks at once, and the diagonals of a band. */
+    public static final int MPP_K = 4;
+    public static final int MPP_BAND = MPP_K * MP_T;
+    /** Diagonals of one launch. The columns of a workgroup then span MPP_W + MPP_H subsequences. */
+    public static final int MPP_W = 8 * MPP_BAND;
+    /** Columns a stage touches per thread, and the columns a workgroup keeps in local memory. */
+    static final int MPP_C = MPP_Q + MPP_K - 1;
+    static final int MPP_L = MPP_BAND + MPP_H;
     /** Query rows (threads) and candidate columns per k-NN tile. */
     public static final int KNN_T = 32;
     /** float32 unit roundoff, and the largest accumulated recurrence error (in correlation) before a reseed. */
@@ -189,6 +201,273 @@ public final class Kernels {
         if (t < rows) {
             best.set(i0 + t, rowBest);
             bestIdx.set(i0 + t, rowArg);
+        }
+    }
+
+    /** Clears the profiles for {@link #mpPairs} and takes the covariance of every subsequence with the first one. */
+    public static void mpInit(KernelContext ctx, FloatArray xc, FloatArray xlo, FloatArray mu, FloatArray mulo, FloatArray first, FloatArray rowBest, FloatArray colBest, int N, int m, int cols) {
+        int id = ctx.globalIdx;
+        if (id < N) {
+            float cov = 0.0f;
+            for (int a = 0; a < m; a++) {
+                cov += ((xc.get(id + a) - mu.get(id)) + (xlo.get(id + a) - mulo.get(id))) * ((xc.get(a) - mu.get(0)) + (xlo.get(a) - mulo.get(0)));
+            }
+            first.set(id, cov);
+            rowBest.set(id, -2.0f);
+        }
+        if (id < cols) {
+            colBest.set(id, -2.0f);
+        }
+    }
+
+    /**
+     * The matrix profile of {@link #mpRowMax} with each pair of subsequences computed once. Row i meets the
+     * columns j = (i + d) mod N for d up to N / 2, so every row has the same work, and the correlation of a
+     * pair counts for both i and j. One launch covers the diagonals range[0] .. range[1] - 1.
+     *
+     * <p>
+     * A workgroup owns MPP_H rows. Each thread walks four neighbouring diagonals, which share most of their
+     * columns, down one stage of MPP_Q rows at a time. It leaves the best of its four correlations per row and
+     * per column in local memory, with the diagonal in the two lowest bits, and the threads then reduce these.
+     * The rows belong to the workgroup alone. The columns do not, so workgroups whose columns can overlap
+     * within a launch write to different copies of the column profile: the first range[2] workgroups share
+     * range[3] copies in turn, and each of the others has its own. A diagonal that passes the last column goes
+     * on from column 0 with first, the covariances of {@link #mpInit}.
+     */
+    public static void mpPairs(KernelContext ctx, FloatArray xc, FloatArray xlo, FloatArray mu, FloatArray mulo, FloatArray inv, FloatArray df, FloatArray dg,
+            FloatArray first, FloatArray rowBest, IntArray rowIdx, FloatArray colBest, IntArray colIdx, IntArray range, int N, int m) {
+        float[] rowT = ctx.allocateFloatLocalArray(MPP_Q * MP_T);
+        float[] colT = ctx.allocateFloatLocalArray(MP_T * MPP_C);
+        float[] cv = ctx.allocateFloatLocalArray(MPP_L);
+        int[] ci = ctx.allocateIntLocalArray(MPP_L);
+        float[] rv = ctx.allocateFloatLocalArray(MPP_R * MP_T);
+        int[] ri = ctx.allocateIntLocalArray(MPP_R * MP_T);
+        int t = ctx.localIdx;
+        int g = ctx.groupIdx;
+        int i0 = g * MPP_H;
+        int dStart = range.get(0);
+        int dEnd = range.get(1);
+        int shared = range.get(2);
+        int copies = range.get(3);
+        int copy = g < shared ? g % copies : copies + g - shared;
+        int colBase = copy * N;
+        int row = t % MPP_Q;
+        int part = t / MPP_Q * MPP_Q;
+        for (int r = 0; r < MPP_R; r++) {
+            rv[r * MP_T + t] = -2.0f;
+            ri[r * MP_T + t] = -1;
+        }
+        for (int w = t; w < MPP_L; w += MP_T) {
+            cv[w] = -2.0f;
+            ci[w] = -1;
+        }
+        for (int dBand = dStart; dBand < dEnd; dBand += MPP_BAND) {
+            int d0 = dBand + MPP_K * t;
+            float cov0 = 0.0f;
+            float cov1 = 0.0f;
+            float cov2 = 0.0f;
+            float cov3 = 0.0f;
+            float err0 = 0.0f;
+            float err1 = 0.0f;
+            float err2 = 0.0f;
+            float err3 = 0.0f;
+            for (int r = 0; r < MPP_R; r++) {
+                int iStage = i0 + r * MPP_Q;
+                // the columns of the four diagonals at the current row, kept from one row to the next
+                int j0 = (iStage + d0) % N;
+                int j1 = (j0 + 1) % N;
+                int j2 = (j0 + 2) % N;
+                float f0 = df.get(j0);
+                float f1 = df.get(j1);
+                float f2 = df.get(j2);
+                float g0 = dg.get(j0);
+                float g1 = dg.get(j1);
+                float g2 = dg.get(j2);
+                float n0 = inv.get(j0);
+                float n1 = inv.get(j1);
+                float n2 = inv.get(j2);
+                // the best correlations of those columns so far in this stage
+                float a0 = -2.0f;
+                float a1 = -2.0f;
+                float a2 = -2.0f;
+                int j3 = j2;
+                for (int s = 0; s < MPP_Q; s++) {
+                    int i = iStage + s;
+                    j3 = j3 + 1 == N ? 0 : j3 + 1;
+                    float rowMax = -2.0f;
+                    float a3 = -2.0f;
+                    if (i < N) {
+                        float fi = df.get(i);
+                        float gi = dg.get(i);
+                        float ni = inv.get(i);
+                        float f3 = df.get(j3);
+                        float g3 = dg.get(j3);
+                        float n3 = inv.get(j3);
+                        float inc0 = fi * g0 + f0 * gi;
+                        float inc1 = fi * g1 + f1 * gi;
+                        float inc2 = fi * g2 + f2 * gi;
+                        float inc3 = fi * g3 + f3 * gi;
+                        err0 += MP_EPS * (TornadoMath.abs(cov0) + TornadoMath.abs(inc0));
+                        err1 += MP_EPS * (TornadoMath.abs(cov1) + TornadoMath.abs(inc1));
+                        err2 += MP_EPS * (TornadoMath.abs(cov2) + TornadoMath.abs(inc2));
+                        err3 += MP_EPS * (TornadoMath.abs(cov3) + TornadoMath.abs(inc3));
+                        float e = TornadoMath.max(TornadoMath.max(err0 * n0, err1 * n1), TornadoMath.max(err2 * n2, err3 * n3));
+                        // the threads of a stage preferably start again together, before the bound is reached
+                        if (r + s == 0 || e * ni > (s == 0 ? 0.7f * MP_TOL : MP_TOL)) {
+                            int k0 = j3 - 3 < 0 ? j3 - 3 + N : j3 - 3;
+                            int k1 = j3 - 2 < 0 ? j3 - 2 + N : j3 - 2;
+                            int k2 = j3 - 1 < 0 ? j3 - 1 + N : j3 - 1;
+                            float mi = mu.get(i);
+                            float li = mulo.get(i);
+                            float m0 = mu.get(k0);
+                            float m1 = mu.get(k1);
+                            float m2 = mu.get(k2);
+                            float m3 = mu.get(j3);
+                            float l0 = mulo.get(k0);
+                            float l1 = mulo.get(k1);
+                            float l2 = mulo.get(k2);
+                            float l3 = mulo.get(j3);
+                            cov0 = 0.0f;
+                            cov1 = 0.0f;
+                            cov2 = 0.0f;
+                            cov3 = 0.0f;
+                            for (int a = 0; a < m; a++) {
+                                float c = (xc.get(i + a) - mi) + (xlo.get(i + a) - li);
+                                cov0 += c * ((xc.get(k0 + a) - m0) + (xlo.get(k0 + a) - l0));
+                                cov1 += c * ((xc.get(k1 + a) - m1) + (xlo.get(k1 + a) - l1));
+                                cov2 += c * ((xc.get(k2 + a) - m2) + (xlo.get(k2 + a) - l2));
+                                cov3 += c * ((xc.get(j3 + a) - m3) + (xlo.get(j3 + a) - l3));
+                            }
+                            err0 = 0.0f;
+                            err1 = 0.0f;
+                            err2 = 0.0f;
+                            err3 = 0.0f;
+                        } else {
+                            cov0 += inc0;
+                            cov1 += inc1;
+                            cov2 += inc2;
+                            cov3 += inc3;
+                            // a diagonal that passes the end of the series goes on from column 0
+                            if (j3 < MPP_K) {
+                                float c = first.get(i);
+                                cov0 = j3 == 3 ? c : cov0;
+                                cov1 = j3 == 2 ? c : cov1;
+                                cov2 = j3 == 1 ? c : cov2;
+                                cov3 = j3 == 0 ? c : cov3;
+                            }
+                        }
+                        float c0 = Float.intBitsToFloat(Float.floatToRawIntBits(cov0 * ni * n0) & -4);
+                        float c1 = Float.intBitsToFloat(Float.floatToRawIntBits(cov1 * ni * n1) & -4 | 1);
+                        float c2 = Float.intBitsToFloat(Float.floatToRawIntBits(cov2 * ni * n2) & -4 | 2);
+                        float c3 = Float.intBitsToFloat(Float.floatToRawIntBits(cov3 * ni * n3) & -4 | 3);
+                        rowMax = TornadoMath.max(TornadoMath.max(c0, c1), TornadoMath.max(c2, c3));
+                        a0 = TornadoMath.max(a0, c0);
+                        a1 = TornadoMath.max(a1, c1);
+                        a2 = TornadoMath.max(a2, c2);
+                        a3 = c3;
+                        f0 = f1;
+                        f1 = f2;
+                        f2 = f3;
+                        g0 = g1;
+                        g1 = g2;
+                        g2 = g3;
+                        n0 = n1;
+                        n1 = n2;
+                        n2 = n3;
+                    }
+                    rowT[s * MP_T + t] = rowMax;
+                    colT[s * MP_T + t] = a0;
+                    a0 = a1;
+                    a1 = a2;
+                    a2 = a3;
+                }
+                colT[MPP_Q * MP_T + t] = a0;
+                colT[(MPP_Q + 1) * MP_T + t] = a1;
+                colT[(MPP_Q + 2) * MP_T + t] = a2;
+                ctx.localBarrier();
+                // a row of the stage, shared by the threads t, t + MPP_Q, ...
+                float rb = rv[r * MP_T + t];
+                int ra = -1;
+                for (int u = part; u < part + MPP_Q; u++) {
+                    float c = rowT[row * MP_T + u];
+                    if (c > rb) {
+                        rb = c;
+                        ra = dBand + MPP_K * u + (Float.floatToRawIntBits(c) & 3);
+                    }
+                }
+                if (ra >= 0) {
+                    rv[r * MP_T + t] = rb;
+                    ri[r * MP_T + t] = ra;
+                }
+                // column c of the stage: thread u holds it at c - 4 u, for the row c - 4 u - diagonal
+                for (int c = t; c < MPP_BAND + MPP_Q - 1; c += MP_T) {
+                    int uLo = c < MPP_C ? 0 : (c - MPP_C + MPP_K) / MPP_K;
+                    int uHi = TornadoMath.min(MP_T - 1, c / MPP_K);
+                    float cb = cv[r * MPP_Q + c];
+                    int ca = -1;
+                    for (int u = uLo; u <= uHi; u++) {
+                        int v = c - MPP_K * u;
+                        float x = colT[v * MP_T + u];
+                        if (x > cb) {
+                            cb = x;
+                            ca = iStage + v - (Float.floatToRawIntBits(x) & 3);
+                        }
+                    }
+                    if (ca >= 0) {
+                        cv[r * MPP_Q + c] = cb;
+                        ci[r * MPP_Q + c] = ca;
+                    }
+                }
+                ctx.localBarrier();
+            }
+            // the first MPP_BAND columns are complete; the rest continue in the next band
+            int flush = dBand + MPP_BAND < dEnd ? MPP_BAND : MPP_L;
+            for (int w = t; w < flush; w += MP_T) {
+                if (cv[w] > -2.0f) {
+                    int at = colBase + (i0 + dBand + w) % N;
+                    if (cv[w] > colBest.get(at)) {
+                        colBest.set(at, cv[w]);
+                        colIdx.set(at, ci[w]);
+                    }
+                }
+            }
+            for (int w = t; w < MPP_L; w += MP_T) {
+                boolean keep = w + MPP_BAND < MPP_L;
+                cv[w] = keep ? cv[TornadoMath.min(w + MPP_BAND, MPP_L - 1)] : -2.0f;
+                ci[w] = keep ? ci[TornadoMath.min(w + MPP_BAND, MPP_L - 1)] : -1;
+            }
+        }
+        ctx.localBarrier();
+        for (int r = 0; r < MPP_R; r++) {
+            int i = i0 + r * MPP_Q + t;
+            if (t < MPP_Q && i < N) {
+                int at = r * MP_T + t;
+                for (int u = at + MPP_Q; u < (r + 1) * MP_T; u += MPP_Q) {
+                    at = rv[u] > rv[at] ? u : at;
+                }
+                if (rv[at] > rowBest.get(i)) {
+                    rowBest.set(i, rv[at]);
+                    rowIdx.set(i, (i + ri[at]) % N);
+                }
+            }
+        }
+    }
+
+    /** The best match of each subsequence over the row profile and the copies of the column profile. */
+    public static void mpMerge(KernelContext ctx, FloatArray rowBest, IntArray rowIdx, FloatArray colBest, IntArray colIdx, FloatArray best, IntArray bestIdx, int N, int copies) {
+        int id = ctx.globalIdx;
+        if (id < N) {
+            float b = rowBest.get(id);
+            int arg = b > -2.0f ? rowIdx.get(id) : -1;
+            for (int c = 0; c < copies; c++) {
+                float v = colBest.get(c * N + id);
+                if (v > b) {
+                    b = v;
+                    arg = colIdx.get(c * N + id);
+                }
+            }
+            best.set(id, b);
+            bestIdx.set(id, arg);
         }
     }
 

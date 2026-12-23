@@ -82,14 +82,24 @@ whole (window x threshold) grid. Whether a point passes a threshold is decided o
 precision (as an integer threshold rank), so ties behave exactly as in TSB-AD. The host computes the
 existence term from per-segment score maxima (sparse table) and the areas.
 
-**MatrixProfile.** A work-group owns 64 rows and sweeps all diagonals in bands of 64. Each thread walks one
-diagonal, seeds the centred dot product directly and advances it with the SCAMP recurrence
-`cov[i+1, j+1] = cov[i, j] + df[i+1] dg[j+1] + df[j+1] dg[i+1]`; correlations go to local memory, where each
-thread reduces one row and keeps the best column. Two measures keep float32 accurate: the series and the
-subsequence means are passed as (value, remainder) float pairs for the seeds, and a running bound on the
-recurrence's rounding error triggers a fresh seed (flat subsequences after large jumps). The host
-recomputes the distance to the selected match in double precision and applies stumpy's rules for constant
-subsequences.
+**MatrixProfile.** Each thread walks diagonals of the distance matrix. It seeds the centred dot product
+directly and advances it with the SCAMP recurrence
+`cov[i+1, j+1] = cov[i, j] + df[i+1] dg[j+1] + df[j+1] dg[i+1]`; the best correlations go to local memory, where
+the threads of a work-group reduce them. Two kernels share this scheme:
+
+- Up to 20,000 subsequences, a work-group owns 64 rows and sweeps all diagonals. Every pair is computed
+  twice, once for each of its subsequences, and the work-groups are independent.
+- Longer series compute each pair once and use it for both subsequences. Row `i` meets the columns
+  `(i + d) mod N` for `d` up to `N / 2`, so all rows have the same work. A work-group owns 128 rows and
+  each thread walks four neighbouring diagonals. The rows belong to one work-group; the columns do not, so
+  work-groups whose columns could overlap write to separate copies of the column profile, which a last task
+  merges. Launches of 2,048 diagonals limit how many copies are needed (about 40 floats and ints per
+  subsequence).
+
+Two measures keep float32 accurate: the series and the subsequence means are passed as (value, remainder)
+float pairs for the seeds, and a running bound on the recurrence's rounding error triggers a fresh seed (flat
+subsequences after large jumps). The host recomputes the distance to the selected match in double precision
+and applies stumpy's rules for constant subsequences.
 
 **Sub-PCA.** The covariance of the standardised window matrix is built on the host in double precision in
 O(N m) using its Hankel structure (`G[a][b] = G[a-1][b-1] - x[a-1] x[b-1] + x[a-1+N] x[b-1+N]`), followed
@@ -113,6 +123,7 @@ NVIDIA A100 (80 GB PCIe, CUDA backend, TornadoVM 8.1.0, JDK 25) against TSB-AD's
 evaluation list: NAB 2, WSD 2, Stock 2, MSL 1, Daphnet 1 and MITDB 2 (1,000 to 650,000 points).
 Both sides score the same files with the same hyperparameters; the CPU scores come from
 `python/run_reference.py` (here from the PyTorch branch's validation run, which writes the same files).
+MatrixProfile's times are from TornadoVM 8.2.0.
 
 | | Sub_PCA | Sub_KNN | KMeansAD_U | MatrixProfile |
 |:--|--:|--:|--:|--:|
@@ -121,10 +132,10 @@ Both sides score the same files with the same hyperparameters; the CPU scores co
 | largest abs. VUS-PR difference | 9.9e-8 | 3.9e-5 | 0.033 | 1.8e-3 |
 | ... after rounding scores to 1e-6 | 2.4e-7 | 0 | 0.033 | 6.6e-7 |
 | CPU time (s) | 106.4 | 312.4 | 943.8 | 171.7 |
-| TornadoVM time, warm (s) | 0.17 | 74.3 | 1.63 | 6.98 |
-| TornadoVM time, first run with JIT (s) | 2.54 | 76.6 | 4.20 | 8.62 |
-| speedup, warm | 634x | 4.2x | 577x | 25x |
-| speedup, first run | 42x | 4.1x | 225x | 20x |
+| TornadoVM time, warm (s) | 0.17 | 74.3 | 1.63 | 3.95 |
+| TornadoVM time, first run with JIT (s) | 2.54 | 76.6 | 4.20 | 7.88 |
+| speedup, warm | 634x | 4.2x | 577x | 43x |
+| speedup, first run | 42x | 4.1x | 225x | 22x |
 | PyTorch branch on the same GPU, speedup (single call) | 13.8x | 4.5x | 96x | 7.6x |
 
 The PyTorch row is not a framework comparison. The two versions share the detectors' definitions but
